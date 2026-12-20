@@ -1094,6 +1094,20 @@
         .end-far.dim { opacity: 0.3; transition: opacity 2.4s ease; }
         #endRab.edge { left: 126%; }
         .end-nest.edge { left: 126%; }
+
+        /* ===== 手机自动播放被拦时的开门键（不用浏览器原生提示，沿用舞台那套冷光） ===== */
+        .rec-unlock { position: absolute; left: 50%; bottom: 27%; z-index: 8;
+            padding: 9px 20px; border-radius: 999px; border: 1px solid rgba(206, 232, 255, 0.34);
+            background: rgba(12, 22, 36, 0.62); -webkit-backdrop-filter: blur(6px); backdrop-filter: blur(6px);
+            color: #EAF2FF; font-size: 0.72rem; letter-spacing: 3px; white-space: nowrap; pointer-events: none;
+            opacity: 0; transform: translate(-50%, 6px);
+            transition: opacity 0.7s ease, transform 0.7s ease;
+            box-shadow: 0 6px 18px rgba(4, 8, 16, 0.45), inset 0 0 12px rgba(206, 232, 255, 0.12); }
+        .rec-unlock.on { opacity: 1; transform: translate(-50%, 0); animation: recUnlockBreath 3.2s ease-in-out infinite; }
+        @keyframes recUnlockBreath {
+            0%, 100% { box-shadow: 0 6px 18px rgba(4, 8, 16, 0.45), inset 0 0 12px rgba(206, 232, 255, 0.12); }
+            50% { box-shadow: 0 6px 22px rgba(4, 8, 16, 0.45), inset 0 0 18px rgba(206, 232, 255, 0.28); }
+        }
     </style>
 </head>
 <body>
@@ -1264,6 +1278,7 @@
             <div class="rec-hold" id="recHold">按住唱</div>
         </div>
         <div class="rec-tip" id="recTip">点着亮起来的音符，点准就开花</div>
+        <div class="rec-unlock" id="recUnlock">点一下开演</div>
 
         <div class="rec-black" id="recBlack">
             <div class="rb-line" id="recB1">我们知道你想去十佳。</div>
@@ -2377,6 +2392,31 @@
     let recHeard = false;
     let recResumeRoomBgm = false;
     let recTickTimer = null;
+
+    // ---------- 独立时间轴：不靠音频 currentTime 也能走 ----------
+    // 手机浏览器里 audio 元数据还没到就 seek 会被直接丢掉，播放从 0 开始，
+    // 于是音符要等两分多钟才出现。这里改成自己数时间，音频只用来轻轻对齐。
+    let recClockT = 0;          // 当前是这首歌的第几秒
+    let recClockLast = 0;       // 上一帧的 performance.now()
+    let recAudioPrev = -1;      // 音频上一次的 currentTime，用来看它有没有真的在走
+    let recAudioStall = 0;      // 音频连续不走的时间
+    let recAudioLive = false;   // 这一帧音频是否真的在推进
+    let recAudioDead = false;   // 音频彻底指望不上，静音也照演
+    let recSeekTries = 0;
+    let recHoldClock = false;   // 被自动播放策略拦着，先把时间轴按住等一次点击
+    let recUnlockOn = false;
+    let recUnlockTimer = 0;
+    let recWakeTries = 0;
+    let recLoopToken = 0;       // 切后台/回来时用它换掉旧的动画循环，绝不并排跑两条
+    let recLastFrame = 0;
+    let recPlayDenied = false;  // play() 被明确拒绝（自动播放被拦），不是加载慢
+    let recAudioSynced = false; // 声音和谱面对上位置了没有
+    let recVolWant = 0.8;       // 这一阶段想要的音量
+    let recVolNow = 0;          // 当前实际音量（没对上位置时压成 0，免得放出错段的歌）
+    let recSyncAt = 0;
+    let recRepairAt = 0;        // 这一轮补救的起点
+    let recRepairStage = 0;
+    let recFragTried = false;
     let recTimers = [];
     let recChorusAudio = null;
 
@@ -2433,6 +2473,8 @@
     }
 
     function recResetUI() {
+        recUnlockHide();
+        recHoldClock = false;
         const blk = document.getElementById('recBlack');
         if (blk) {
             blk.style.display = 'flex';
@@ -2515,28 +2557,214 @@
         });
     }
 
+    function recUnlockShow() {
+        const el = document.getElementById('recUnlock');
+        if (!el) return;
+        recUnlockOn = true;
+        el.classList.add('on');
+    }
+    function recUnlockHide() {
+        const el = document.getElementById('recUnlock');
+        recUnlockOn = false;
+        if (el) el.classList.remove('on');
+    }
+    // 把音频挪到谱面当前的位置。手机上有两种失败：
+    //   ① 元数据还没到就设 currentTime → 直接被丢掉；
+    //   ② 只缓冲了开头，跳到 2:20 又被拉回 0:00。
+    // 所以三级来：普通 seek（等 loadedmetadata）→ 停一下再 seek → 换 #t= 片段重载。
+    function recSeekOnce(a) {
+        try { a.currentTime = recClockT; } catch (e) {}
+        if (a.readyState < 1) {
+            const once = function () {
+                a.removeEventListener('loadedmetadata', once);
+                if (recPlaying()) { try { a.currentTime = recClockT; } catch (e) {} }
+            };
+            a.addEventListener('loadedmetadata', once);
+        }
+    }
+    function recPlaying() {
+        return recPhase === 'game' || recPhase === 'prep' || recPhase === 'sing' || recPhase === 'chorus';
+    }
+    function recSeek(a, force) {
+        if (!a) return;
+        const now = performance.now();
+        if (!force && now - recSyncAt < 1200) return;
+        recSyncAt = now;
+        recFixAudio(a);
+    }
+    // 三级补救。音量在没对上之前一直是 0，所以她不会听见错段；
+    // 一步步试，试到点就收，不在这儿反复重载把曲子拖死
+    function recFixAudio(a) {
+        if (!a) return;
+        const now = performance.now();
+        if (!recRepairAt) recRepairAt = now;
+        const age = now - recRepairAt;
+        recSeekTries += 1;
+        if (recRepairStage === 0) {
+            if (age > 2600) { recRepairStage = 1; }
+            else { recSeekOnce(a); return; }
+        }
+        if (recRepairStage === 1) {
+            if (age > 6500) { recRepairStage = 2; }
+            else {
+                try { a.pause(); } catch (e) {}
+                recSeekOnce(a);
+                if (a.paused) {
+                    const p = a.play();
+                    if (p && p.catch) p.catch(function () { recPlayDenied = true; });
+                }
+                return;
+            }
+        }
+        if (recRepairStage === 2) {
+            if (age > 12000) {
+                // 这手机实在跳不过去：安静把节目演完，别让音符跟着遭殃
+                recRepairStage = 3;
+                recAudioDead = true;
+                return;
+            }
+            if (!recFragTried) {
+                recFragTried = true;
+                const at = Math.max(0, Math.round(recClockT));
+                try { a.pause(); } catch (e) {}
+                try { a.src = './bgm.mp3#t=' + at; a.load(); } catch (e) {}
+                const once = function () {
+                    a.removeEventListener('loadedmetadata', once);
+                    if (!recPlaying()) return;
+                    const p = a.play();
+                    if (p && p.catch) p.catch(function () { recPlayDenied = true; });
+                };
+                a.addEventListener('loadedmetadata', once);
+            }
+        }
+    }
+    // 音量：位置没对上就压成 0，对上以后淡回来，免得放出错段的那两分钟
+    function recApplyVol(a) {
+        if (!a) return;
+        const want = (!recAudioSynced || recAudioDead) ? 0 : recVolWant;
+        if (Math.abs(recVolNow - want) < 0.004) return;
+        const step = 0.05;
+        recVolNow += Math.max(-step, Math.min(step, want - recVolNow));
+        if (Math.abs(recVolNow - want) <= step) recVolNow = want;
+        try { a.volume = Math.max(0, Math.min(1, recVolNow)); } catch (e) {}
+    }
+    function recAdvanceClock() {
+        const now = performance.now();
+        if (!recClockLast) recClockLast = now;
+        const dt = Math.min(0.12, (now - recClockLast) / 1000);   // 掉帧、切后台回来都只补一帧
+        recClockLast = now;
+        const a = recAudioEl();
+        let live = false;
+        if (a && !recAudioDead && !a.paused && a.readyState >= 2) {
+            const at = a.currentTime;
+            if (recAudioPrev < 0) {
+                recAudioPrev = at;
+            } else if (at - recAudioPrev > 0.0004) {
+                recAudioStall = 0; recAudioPrev = at; live = true;
+            } else {
+                recAudioStall += dt; recAudioPrev = at;
+            }
+            if (recAudioStall > 0.7) live = false;
+        }
+        recAudioLive = live;
+        if (live && a) {
+            const off = Math.abs(a.currentTime - recClockT);
+            recAudioSynced = off < 2.5;
+            if (recAudioSynced) { recRepairAt = 0; recRepairStage = 0; recFragTried = false; }
+            else recSeek(a, false);                   // 一直往回拽，直到拽回来
+        } else {
+            recAudioSynced = false;
+        }
+        recApplyVol(a);
+        if (recHoldClock) return;
+        recClockT += dt;
+        if (recAudioSynced && a) {
+            recClockT += (a.currentTime - recClockT) * 0.08;      // 对上以后轻轻咬住它，不硬跳
+        }
+    }
+    // 早点把曲子的元数据拉下来：这一屏最容易卡在「跳到 2:20」那一步，
+    // 第一次点屏幕时顺手预热，等她真走到唱片机，位置已经能直接跳
+    (function recWarm() {
+        let done = false;
+        const go = function () {
+            if (done) return;
+            done = true;
+            document.removeEventListener('pointerdown', go, true);
+            document.removeEventListener('touchstart', go, { capture: true, passive: true });
+            const a = recAudioEl();
+            if (!a || recPlaying() || recPhase === 'done') return;
+            try { a.preload = 'auto'; a.load(); } catch (e) {}
+        };
+        document.addEventListener('pointerdown', go, true);
+        document.addEventListener('touchstart', go, { capture: true, passive: true });
+    })();
+
+    // 用户这一下点击：解锁音频，并把按住的时间轴放开
+    function recWake() {
+        const a = recAudioEl();
+        recUnlockHide();
+        recHoldClock = false;
+        recWakeTries += 1;
+        if (!a) { recAudioDead = true; return; }
+        recPlayDenied = false;
+        recSeek(a, true);
+        const p = a.play();
+        if (p && p.catch) p.catch(function () { recPlayDenied = true; });
+        clearTimeout(recUnlockTimer);
+        recUnlockTimer = setTimeout(function () {
+            if (recPhase !== 'game' && recPhase !== 'prep' && recPhase !== 'sing' && recPhase !== 'chorus') return;
+            if (recAudioLive) { recAudioDead = false; return; }
+            if (recWakeTries >= 3) recAudioDead = true;      // 试过几次还起不来，就静音把节目演完
+            else { recHoldClock = false; recUnlockShow(); }  // 还能再点
+        }, 1100);
+    }
+
     function recBeginSong() {
         const a = recAudioEl();
         if (!a) { recShowFinal(); return; }
-        a.volume = 0.8;
-        try { a.currentTime = REC_SONG.start; } catch (e) {}
-        const p = a.play();
-        if (p && p.catch) p.catch(function () {});
+        recClockT = REC_SONG.start;
+        recClockLast = 0;
+        recAudioPrev = -1;
+        recAudioStall = 0;
+        recAudioLive = false;
+        recAudioDead = false;
+        recSeekTries = 0;
+        recWakeTries = 0;
+        recPlayDenied = false;
+        recAudioSynced = false;
+        recRepairAt = 0;
+        recRepairStage = 0;
+        recFragTried = false;
+        recVolWant = 0.8;
+        recVolNow = 0;
+        recSyncAt = 0;
+        recHoldClock = false;
+        recUnlockHide();
+        try { a.volume = 0; } catch (e) {}
         a.onended = function () { if (recPhase === 'chorus') recShowFinal(); };
-        a.onerror = function () { if (recPhase !== 'idle' && recPhase !== 'done') recShowFinal(); };
+        a.onerror = function () { recAudioDead = true; };   // 曲子放不出来也照演，别卡在这一屏
+        recSeek(a, true);
+        const p = a.play();
+        if (p && p.catch) p.catch(function (err) { recPlayDenied = true; });
+        else if (a.paused) recPlayDenied = true;
         recPhase = 'game';
         recResize();
-        cancelAnimationFrame(recRaf);
-        recRaf = requestAnimationFrame(recLoop);
+        recKickLoop();
         clearInterval(recTickTimer);
         recTickTimer = setInterval(recTick, 300);
         recTip('点着亮起来的音符，点准就开花', true);
+        // 一秒多还没响：只有「被明确拒绝」才按住时间轴等她点一下；
+        // 只是加载慢就照走，谱面不等音频
+        recLater(1300, function () {
+            if (recPhase !== 'game' || recAudioLive || recAudioDead || !recPlayDenied) return;
+            recHoldClock = true;
+            recUnlockShow();
+        });
     }
 
     function recTick() {
         if (recPhase === 'intro' || recPhase === 'done' || recPhase === 'idle') return;
-        const a = recAudioEl();
-        const t = a ? a.currentTime : 0;
+        const t = recClockT;
         const hud = document.getElementById('recTime');
         if (hud) hud.textContent = recFmt(t);
         if (recPhase === 'game') {
@@ -2550,12 +2778,31 @@
         }
     }
 
-    function recLoop() {
-        if (recPhase !== 'game') return;
-        const a = recAudioEl();
-        recDraw(a ? a.currentTime : 0);
-        recRaf = requestAnimationFrame(recLoop);
+    function recLoop(token) {
+        if (token !== recLoopToken) return;      // 旧循环，已经换过一轮了，直接退
+        if (recPhase !== 'game' && recPhase !== 'prep' && recPhase !== 'sing' && recPhase !== 'chorus') return;
+        recLastFrame = performance.now();
+        recAdvanceClock();                       // 时间轴每帧都走，画面才有音符
+        if (recPhase === 'game') recDraw(recClockT);
+        recRaf = requestAnimationFrame(function () { recLoop(token); });
     }
+    function recKickLoop() {
+        recLoopToken += 1;
+        cancelAnimationFrame(recRaf);
+        const token = recLoopToken;
+        recLastFrame = performance.now();
+        recRaf = requestAnimationFrame(function () { recLoop(token); });
+    }
+    // 切出去回消息再回来：把卡住的帧接上，不并排跑两条循环，也不重来
+    document.addEventListener('visibilitychange', function () {
+        if (document.visibilityState !== 'visible') return;
+        if (recPhase !== 'game' && recPhase !== 'prep' && recPhase !== 'sing' && recPhase !== 'chorus') return;
+        if (performance.now() - recLastFrame < 260) return;
+        recClockLast = 0;                        // 断档只补一帧，不把后台时间一口气算进来
+        recKickLoop();
+        const a = recAudioEl();
+        if (a && !a.paused && !recAudioDead && Math.abs(a.currentTime - recClockT) > 4) recSeek(a);
+    });
 
     function recEnterPrep() {
         if (recPhase !== 'game') return;
@@ -2583,8 +2830,7 @@
     function recEnterSing() {
         if (recPhase !== 'prep') return;
         recPhase = 'sing';
-        const a = recAudioEl();
-        if (a) a.volume = 0.42;
+        recVolWant = 0.42;
         const ly = document.getElementById('recLyricBlock');
         if (ly) ly.classList.add('live');
         recTip('跟着伴奏唱，按住不放就行', true);
@@ -2594,8 +2840,7 @@
         if (recPhase === 'chorus' || recPhase === 'done') return;
         recPhase = 'chorus';
         // 不收她的麦克风：权限给了就一直开着，她想唱多久就唱多久，不自动切走
-        const a = recAudioEl();
-        if (a) a.volume = 0.95;
+        recVolWant = 0.95;
         const ly = document.getElementById('recLyricBlock');
         if (ly) {
             ly.classList.remove('on', 'live', 'chorus');
@@ -2652,13 +2897,16 @@
     function recShowFinal() {
         if (recPhase === 'done') return;
         recPhase = 'done';
+        recUnlockHide();
+        recHoldClock = false;
         cancelAnimationFrame(recRaf);
         clearInterval(recTickTimer);
         recTickTimer = null;
         recClearTimers();
         recHoldEnd();
         const a = recAudioEl();
-        if (a) { a.volume = 0.5; a.onended = null; }
+        recVolWant = 0.5;
+        if (a) { recVolNow = 0.5; try { a.volume = 0.5; } catch (e) {} a.onended = null; }
         const bar = document.getElementById('recSingBar');
         if (bar) bar.classList.remove('on');
         const ly = document.getElementById('recLyricBlock');
@@ -2694,6 +2942,8 @@
     function recLeave() {
         if (recPhase === 'idle') return;
         recPhase = 'idle';
+        recUnlockHide();
+        recHoldClock = false;
         cancelAnimationFrame(recRaf);
         clearInterval(recTickTimer);
         recTickTimer = null;
@@ -2911,13 +3161,18 @@
         }
     }
 
+    function recEvXY(e) {
+        if (e && typeof e.clientX === 'number' && typeof e.clientY === 'number') return { x: e.clientX, y: e.clientY };
+        const tp = (e && e.touches && e.touches[0]) || (e && e.changedTouches && e.changedTouches[0]);
+        return tp ? { x: tp.clientX, y: tp.clientY } : { x: 0, y: 0 };
+    }
+
     function recTap(e) {
         if (recPhase !== 'game') return;
         if (e.target && e.target.closest && e.target.closest('button')) return;
         const c = document.getElementById('recCanvas');
         if (!c) return;
-        const a = recAudioEl();
-        const t = a ? a.currentTime : 0;
+        const t = recClockT;
         const W = c.clientWidth, H = c.clientHeight;
         const hitY = H * 0.74;
         const lanes = [W * 0.3, W * 0.5, W * 0.7];
@@ -2932,7 +3187,8 @@
             recBurst(lanes[REC_CHART[best][1] - 1], hitY, false);
         } else {
             const r = c.getBoundingClientRect();
-            recBurst(e.clientX - r.left, e.clientY - r.top, true);
+            const pt = recEvXY(e);
+            recBurst(pt.x - r.left, pt.y - r.top, true);
         }
     }
 
@@ -2949,15 +3205,32 @@
         window.addEventListener('pointercancel', function () { recHoldEnd(); });
     })();
 
+    function recSceneTap(e) {
+        // 手机被自动播放策略拦着时，点一下就把音频放出来（不弹浏览器原生提示）；
+        // 起不来就再点一下重试，最多三次，之后静音把节目演完
+        if (recPhase === 'game' && !recAudioLive && recWakeTries < 3) recWake();
+        recTap(e);
+    }
     document.addEventListener('pointerdown', function (e) {
         const sc = document.getElementById('scene-record');
         if (!sc || sc.style.display === 'none' || sc.style.opacity === '0') return;
         if (!sc.contains(e.target)) return;
-        recTap(e);
+        recSceneTap(e);
     }, true);
+    if (!window.PointerEvent) {
+        // 很老的安卓浏览器没有 Pointer Events，补一套 touchstart
+        document.addEventListener('touchstart', function (e) {
+            const sc = document.getElementById('scene-record');
+            if (!sc || sc.style.display === 'none' || sc.style.opacity === '0') return;
+            if (!sc.contains(e.target)) return;
+            recSceneTap(e);
+        }, { capture: true, passive: true });
+    }
 
     window.addEventListener('resize', function () {
-        if (recPhase === 'game') recResize();
+        // 手机地址栏伸缩会不停触发 resize，这里只重算画布，不动时间轴和进度
+        if (recPhase === 'game' || recPhase === 'prep' || recPhase === 'sing' || recPhase === 'chorus') recResize();
+        if (recPhase === 'game') recDraw(recClockT);
     });
 
     // 只在音符阶段取一次麦克风电平（用于判断她到底唱没唱），不做任何存储
@@ -4857,7 +5130,7 @@
         var farEl = document.getElementById('endFar');
         var lamps = [].slice.call(scene.querySelectorAll('.end-lamp'));
 
-        var E = { on: false, timers: [], raf: 0, chorus: null, watchdog: 0, blinkT: 0 };
+        var E = { on: false, timers: [], raf: 0, chorus: null, watchdog: 0, blinkT: 0, musicAt: 0, musicFrom: 0, tapArmed: false, tapTries: 0 };
 
         var LINES_A = [
             '焦焦 到此为止这个网站就正式结束啦',
@@ -4906,7 +5179,14 @@
         }
 
         // ---- 音乐 ----
+        function dropTapRetry() {
+            E.tapArmed = false;
+            document.removeEventListener('pointerdown', onTapRetry, true);
+            document.removeEventListener('touchstart', onTapRetry, { capture: true, passive: true });
+        }
+
         function pauseAllMusic() {
+            dropTapRetry();
             // 页面上所有声音一律停掉，只留下画面
             try { bgm.pause(); } catch (err) {}
             [].slice.call(document.querySelectorAll('audio')).forEach(function (a) {
@@ -4923,15 +5203,75 @@
             try { if (bgm.currentTime >= SONG_END) stopMusic(); } catch (err) {}
         }
 
+        // ---- 播放兜底：手机上被自动播放策略拦住时，静默重试；
+        //      还起不来就等她在这一屏空白处点一下（不出按钮、不改版式），
+        //      点下去直接把 play() 补上，并且按已经过去的时间对齐位置 ----
+        function endSeek(el, at) {
+            if (!el) return;
+            try { el.currentTime = at; } catch (err) {}
+            if (el.readyState < 1) {
+                var once = function () {
+                    el.removeEventListener('loadedmetadata', once);
+                    try { el.currentTime = at; } catch (err) {}
+                };
+                el.addEventListener('loadedmetadata', once);
+            }
+        }
+
+        function endPlay(el) {
+            if (!el) return null;
+            var p = null;
+            try { p = el.play(); } catch (err) { p = null; }
+            if (p && p.catch) p.catch(function () { armTapRetry(); });
+            else if (el.paused) setTimeout(function () { if (el.paused) armTapRetry(); }, 260);
+            return p;
+        }
+
+        function armTapRetry() {
+            if (!E.on || E.tapArmed) return;
+            E.tapArmed = true;
+            document.addEventListener('pointerdown', onTapRetry, true);
+            document.addEventListener('touchstart', onTapRetry, { capture: true, passive: true });
+        }
+
+        function onTapRetry() {
+            document.removeEventListener('pointerdown', onTapRetry, true);
+            document.removeEventListener('touchstart', onTapRetry, { capture: true, passive: true });
+            E.tapArmed = false;
+            if (!E.on) return;
+            resumeSong();
+        }
+
+        // 按「音乐本来该走到哪」补上位置，接着放，不回头重来
+        function resumeSong() {
+            if (!E.musicFrom) return;
+            var off = Math.min((performance.now() - E.musicAt) / 1000, (SONG_END - DROP_AT) - 1);
+            var at = DROP_AT + Math.max(0, off);
+            if (bgm.paused) {
+                endSeek(bgm, at);
+                endPlay(bgm);
+                E.tapTries += 1;
+                if (E.tapTries < 3) {
+                    E.timers.push(setTimeout(function () { if (E.on && bgm.paused) armTapRetry(); }, 900));
+                }
+            }
+            if (E.chorus && E.chorus.paused) {
+                var co = Math.max(0, (performance.now() - E.musicAt) / 1000);
+                endSeek(E.chorus, co);
+                endPlay(E.chorus);
+            }
+        }
+
         function startMusic() {
+            E.musicFrom = DROP_AT;
+            E.musicAt = performance.now();
+            E.tapTries = 0;
             try {
                 bgm.loop = false;
                 bgm.volume = 0.42;
-                bgm.currentTime = DROP_AT;
             } catch (err) {}
-            var p = null;
-            try { p = bgm.play(); } catch (err) {}
-            if (p && p.catch) p.catch(function () {});
+            endSeek(bgm, DROP_AT);
+            endPlay(bgm);
             bgm.addEventListener('timeupdate', guardSong);
 
             // 合唱轨：她把 REC_CHORUS_SRC 填上就自动叠进来，空着只放原曲
@@ -4946,11 +5286,14 @@
                     }
                     if (E.chorus.getAttribute('src') !== src) E.chorus.src = src;
                     E.chorus.volume = 0.9;
-                    E.chorus.currentTime = 0;
-                    var q = E.chorus.play();
-                    if (q && q.catch) q.catch(function () {});
+                    endSeek(E.chorus, 0);
+                    endPlay(E.chorus);
                 } catch (err) {}
             }
+
+            E.timers.push(setTimeout(function () {
+                if (E.on && bgm.paused) armTapRetry();
+            }, 1200));
 
             clearTimeout(E.watchdog);
             E.watchdog = setTimeout(stopMusic, (SONG_END - DROP_AT) * 1000 + 1000);
@@ -5123,10 +5466,13 @@
             run();
         };
 
-        // 调试直达时没有用户手势，浏览器不让自动放音，随便点一下就能解锁
+        // 调试直达时没有用户手势，浏览器不让自动放音，随便点一下就能解锁。
+        // 注意：这一刻要是 205 秒那轨已经起播了，就绝不能再去暂停、归零，
+        // 否则会把刚起来的音乐打回去重来。
         function primeAudio() {
             var once = function () {
                 document.removeEventListener('pointerdown', once);
+                if (E.musicFrom) return;
                 try {
                     var v = bgm.volume;
                     bgm.volume = 0;
@@ -5134,6 +5480,7 @@
                     if (p && p.then) {
                         p.then(function () {
                             setTimeout(function () {
+                                if (E.musicFrom) { bgm.volume = v; return; }
                                 bgm.pause();
                                 bgm.volume = v;
                                 try { bgm.currentTime = 0; } catch (err) {}
